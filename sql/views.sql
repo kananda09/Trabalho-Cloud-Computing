@@ -87,8 +87,7 @@ SELECT
     cine.no_cine_rotulo,
     CASE
         WHEN dc.tp_modalidade_ensino = 2 OR e.co_modalidade = 0 THEN
-            CASE e.co_uf_curso
-                WHEN 11 THEN 'RO' WHEN 12 THEN 'AC' WHEN 13 THEN 'AM'
+            CASE NULLIF(TRIM((e.co_uf_curso)::text), '')::integer WHEN 11 THEN 'RO' WHEN 12 THEN 'AC' WHEN 13 THEN 'AM'
                 WHEN 14 THEN 'RR' WHEN 15 THEN 'PA' WHEN 16 THEN 'AP'
                 WHEN 17 THEN 'TO' WHEN 21 THEN 'MA' WHEN 22 THEN 'PI'
                 WHEN 23 THEN 'CE' WHEN 24 THEN 'RN' WHEN 25 THEN 'PB'

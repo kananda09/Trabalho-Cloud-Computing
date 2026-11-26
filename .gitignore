@@ -1,0 +1,40 @@
+# Credenciais e segredos (nunca subir no Git)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Ambiente virtual e cache Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Terraform (estado e variáveis sensíveis)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!**/terraform.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Arquivos temporários, backups e sistema
+*.bak
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
