@@ -38,3 +38,24 @@ override.tf.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Proteção de arquivos locais e bases brutas
+secrets.toml
+*.p12
+*.pfx
+*.crt
+*.cer
+*.tfplan
+ENV/
+.python-version.local
+.mypy_cache/
+.ruff_cache/
+data/raw/**
+!data/raw/README.md
+data/validacao/
+data/processed/**
+!data/processed/README.md
+!data/processed/censo_2024_area1.csv.gz
+!data/processed/enade_2023_area1.csv.gz
+*.parquet
+*.feather

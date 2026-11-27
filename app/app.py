@@ -194,7 +194,7 @@ def carregar_via_aiven(config) -> pd.DataFrame:
     import psycopg2
 
     host = str(config["DB_HOST"]).strip()
-    socket_local = host.startswith("/")
+    socket_local = host.startswith("/") and "," not in host
     local = socket_local or host in ("127.0.0.1", "::1", "localhost")
     faltantes = [
         nome for nome in CAMPOS_POSTGRES if not config[nome]
@@ -209,6 +209,9 @@ def carregar_via_aiven(config) -> pd.DataFrame:
     sslmode = config["DB_SSLMODE"] or "require"
     if sslmode not in ("require", "verify-ca", "verify-full") and not (local and sslmode == "disable"):
         raise ValueError("Modo TLS inválido")
+    modo_configurado = str(config["APP_DATA_MODE"]).strip().lower()
+    if modo_configurado == "postgres" and not local and sslmode != "verify-full":
+        raise ValueError("Conexão remota em produção requer TLS verify-full")
     ca_path, ca_pem = config["DB_SSLROOTCERT"], config["DB_SSL_CA_PEM"]
     if ca_path and ca_pem:
         raise ValueError("Informe uma única origem para a CA")
@@ -232,11 +235,17 @@ def carregar_via_aiven(config) -> pd.DataFrame:
             **ssl_options,
         )))
         with conn.cursor() as cursor:
-            cursor.execute("SELECT * FROM public.vw_observatorio_censo_enade;")
-            return pd.DataFrame.from_records(
+            recorte_sql = Path(__file__).resolve().parents[1] / "sql" / "cursos.sql"
+            cursor.execute(recorte_sql.read_text(encoding="utf-8") + "\nSELECT * FROM cursos")
+            dados = pd.DataFrame.from_records(
                 cursor.fetchall(), columns=[column.name.lower() for column in cursor.description],
                 coerce_float=True,
             )
+        if dados["co_curso"].isna().any() or not dados["co_curso"].is_unique:
+            raise ValueError("Recorte PostgreSQL com chave de curso inválida")
+        dados.attrs["postgres_local"] = local
+        dados.attrs["postgres_tls"] = conn.info.ssl_in_use
+        return dados
 
 
 carregar_postgres_cache = st.cache_data(ttl=120, max_entries=2, show_spinner=False)(carregar_via_aiven)
@@ -392,6 +401,9 @@ def formatar_percentual(valor):
 
 
 def preparar_filtros(df):
+    if "uf_oferta" in df:
+        # O PostgreSQL usa as categorias definidas na consulta por curso.
+        return df.rename(columns={"uf_oferta": "uf_final", "area_cine": "no_cine_rotulo"})
     df = df.copy()
     df["grau_academico"] = df["tp_grau_academico"].map(GRAU_MAP).fillna("Outro / Não definido")
     df["modalidade_ensino"] = df["tp_modalidade_ensino"].map(MODALIDADE_CENSO_MAP).fillna("Não informada")
@@ -455,7 +467,7 @@ def obter_dados(preferir_local: bool, config, exige_postgres: bool):
             with st.spinner("Consultando PostgreSQL..."):
                 carregar = carregar_via_aiven if exige_postgres else carregar_postgres_cache
                 df = carregar(config)
-            return df, "PostgreSQL (vw_observatorio_censo_enade)"
+            return df, "PostgreSQL local" if df.attrs["postgres_local"] else "PostgreSQL remoto"
         except Exception as exc:
             logger.warning(
                 "Consulta PostgreSQL indisponível (tipo=%s, sqlstate=%s)",
@@ -490,7 +502,7 @@ if modo == "csv":
     fonte = "CSVs Locais (data/processed/)" if df is not None else None
 else:
     df, fonte = obter_dados(preferir_local, config, exige_postgres)
-latencia_ms = (time.perf_counter() - t_inicio) * 1000.0
+tempo_obtencao_ms = (time.perf_counter() - t_inicio) * 1000.0
 
 if df is None and exige_postgres:
     st.error("PostgreSQL indisponível no modo de publicação. Informe a equipe responsável.")
@@ -503,7 +515,8 @@ if df is None:
     )
     st.stop()
 
-badge_cloud = "● Aiven PostgreSQL · Free Tier" if "PostgreSQL" in str(fonte) else "● Modo Local (CSV)"
+usou_postgres = "postgres_tls" in df.attrs
+badge_cloud = f"● {fonte}" if usou_postgres else "● Modo Local (CSV)"
 
 st.markdown(f"""
 <header class="observatorio-hero">
@@ -621,7 +634,7 @@ st.markdown(f"""
   <strong>Síntese do recorte atual:</strong> Entre as <strong>{matr_fmt}</strong> matrículas ativas analisadas na Área 1,
   as mulheres representam <strong>{formatar_percentual(kpis['feminino'])}</strong> (ODS 5) e estudantes pretos ou pardos somam
   <strong>{formatar_percentual(kpis['preta_parda'])}</strong> entre os declarados (ODS 18).
-  A taxa agregada de desvinculação chega a <strong>{formatar_percentual(kpis['desvinculacao'])}</strong>, enquanto a média ENADE 2023
+  A composição anual de desvinculação é de <strong>{formatar_percentual(kpis['desvinculacao'])}</strong>, enquanto a média ENADE 2023
   é de <strong>{formatar_decimal(kpis['media_enade'])}</strong> pontos (cobertura em {kpis['cursos_enade']} de {kpis['cursos']} cursos · {formatar_percentual(kpis['cobertura'])}).
 </div>
 """, unsafe_allow_html=True)
@@ -900,7 +913,7 @@ with tab_intersec:
             st.plotly_chart(fig_matriz, width="stretch", theme=None, config={"displayModeBar": False})
 
         with col_bar:
-            st.markdown("**Taxa de desvinculação (%) por perfil interseccional**")
+            st.markdown("**Composição anual de desvinculação (%) por perfil**")
             fig_desv_perfil = px.bar(
                 matriz,
                 x="Faixa Preta/Parda",
@@ -997,10 +1010,10 @@ with tab_transparencia:
 
 st.divider()
 if True:
-    st.subheader("Arquitetura Cloud & Telemetria do Pipeline (Aiven Free Tier)")
+    st.subheader("Arquitetura e telemetria do painel")
     st.caption(
-        "Visão técnica da integração ponta a ponta: ingestão de microdados públicos, modelagem estrela "
-        "no PostgreSQL gerenciado da Aiven e consumo analítico em tempo real."
+        "Fluxo de microdados públicos, modelagem dimensional e leitura pelo dashboard. "
+        "A telemetria indica a fonte efetivamente utilizada nesta renderização."
     )
 
     st.markdown("""
@@ -1013,7 +1026,7 @@ if True:
       <div class="arquitetura-step">
         <div class="arquitetura-step-num">Etapa 2 · ETL &amp; IaC</div>
         <h4>Python &amp; Terraform</h4>
-        <p>Padronização, tipagem, testes automatizados (pytest) e provisionamento via provedor <code>aiven/aiven</code>.</p>
+        <p>Padronização, tipagem e testes automatizados. A configuração Terraform declara o PostgreSQL via <code>aiven/aiven</code>.</p>
       </div>
       <div class="arquitetura-step">
         <div class="arquitetura-step-num">Etapa 3 · Banco Cloud</div>
@@ -1022,51 +1035,47 @@ if True:
       </div>
       <div class="arquitetura-step">
         <div class="arquitetura-step-num">Etapa 4 · Camada Analítica</div>
-        <h4>Views &amp; Streamlit</h4>
-        <p>Consulta somente leitura na view <code>vw_observatorio_censo_enade</code> via TLS (<code>sslmode=require</code>).</p>
+        <h4>Streamlit Community Cloud</h4>
+        <p>Consulta de leitura às tabelas PostgreSQL. O Streamlit também pode carregar os CSVs locais.</p>
       </div>
     </div>
     """, unsafe_allow_html=True)
 
     registros_fmt = f"{len(df):,}".replace(",", ".")
-    ssl_fmt = (config["DB_SSLMODE"] or "require").upper()
+    tls_estado = "Não se aplica"
+    if usou_postgres:
+        tls_estado = "Ativo" if df.attrs["postgres_tls"] else "Inativo"
     st.markdown(f"""
     <div class="arquitetura-pipeline">
       <div class="arquitetura-step">
-        <div class="arquitetura-step-num">Modo de Operação</div>
-        <div class="telemetria-valor">{modo.upper()}</div>
-        <p>Política de origem configurada</p>
+        <div class="arquitetura-step-num">Fonte em uso</div>
+        <div class="telemetria-valor">{badge_cloud.removeprefix("● ")}</div>
+        <p>Política configurada: {modo.upper()}</p>
       </div>
       <div class="arquitetura-step">
-        <div class="arquitetura-step-num">Registros na View</div>
+        <div class="arquitetura-step-num">Cursos carregados</div>
         <div class="telemetria-valor">{registros_fmt}</div>
         <p>Cursos consolidados Censo × ENADE</p>
       </div>
       <div class="arquitetura-step">
-        <div class="arquitetura-step-num">Latência de Carga</div>
-        <div class="telemetria-valor">{latencia_ms:.0f} ms</div>
-        <p>Tempo de leitura da fonte ativa</p>
+        <div class="arquitetura-step-num">Tempo de obtenção</div>
+        <div class="telemetria-valor">{tempo_obtencao_ms:.0f} ms</div>
+        <p>Tempo nesta renderização, incluindo eventual cache</p>
       </div>
       <div class="arquitetura-step">
         <div class="arquitetura-step-num">Segurança TLS</div>
-        <div class="telemetria-valor">{ssl_fmt}</div>
-        <p>Conexão criptografada read-only</p>
+        <div class="telemetria-valor">{tls_estado}</div>
+        <p>Estado TLS da sessão que forneceu os dados</p>
       </div>
     </div>
     """, unsafe_allow_html=True)
 
-    host_mascarado = str(config["DB_HOST"] or "local")
-    if "." in host_mascarado:
-        partes = host_mascarado.split(".")
-        host_mascarado = f"{partes[0][:14]}***.{'.'.join(partes[1:])}"
-
     st.dataframe(
         pd.DataFrame([
-            {"Camada": "Banco Gerenciado", "Componente": "Aiven for PostgreSQL (Free Tier 1 GB)", "Status / Detalhe": f"Ativo · {host_mascarado}"},
-            {"Camada": "Objeto Analítico", "Componente": "public.vw_observatorio_censo_enade", "Status / Detalhe": f"{len(df)} cursos × {len(df.columns)} colunas"},
-            {"Camada": "Modelagem Estrela", "Componente": "dim_curso, dim_localizacao, fato_censo_curso, fato_enade_curso", "Status / Detalhe": "Integridade referencial e constraints aplicadas"},
-            {"Camada": "Infraestrutura como Código", "Componente": "Terraform (terraform/main.tf, variables.tf)", "Status / Detalhe": "Sem credenciais expostas no código-fonte"},
-            {"Camada": "Segurança & Governança", "Componente": "Sessão Read-Only + TLS + .gitignore / Secrets", "Status / Detalhe": "default_transaction_read_only=on"},
+            {"Camada": "Fonte", "Componente": fonte, "Status / Detalhe": "Dados carregados"},
+            {"Camada": "Recorte analítico", "Componente": "Consulta às tabelas" if usou_postgres else "Agregação dos CSVs", "Status / Detalhe": f"{len(df)} cursos"},
+            {"Camada": "Infraestrutura como código", "Componente": "terraform/main.tf", "Status / Detalhe": "Configuração versionada"},
+            {"Camada": "Sessão PostgreSQL", "Componente": "Somente leitura" if usou_postgres else "Não se aplica", "Status / Detalhe": f"TLS: {tls_estado}"},
         ]),
         width="stretch",
         hide_index=True,
